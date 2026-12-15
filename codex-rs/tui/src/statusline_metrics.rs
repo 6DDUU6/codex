@@ -4,7 +4,6 @@ use crate::chatwidget::ChatWidget;
 use crate::legacy_core::config::Config;
 use codex_config::types::DEFAULT_OTEL_ENVIRONMENT;
 use codex_config::types::OtelExporterKind;
-use codex_features::Feature;
 use codex_otel::MetricsClient;
 
 #[derive(Default)]
@@ -40,7 +39,9 @@ impl StatuslineMetrics {
                     .into_iter()
                     .all(|key| get(key).is_none_or(|value| value.is_empty()))
             }
-            OtelExporterKind::OtlpHttp { .. } | OtelExporterKind::OtlpGrpc { .. } => true,
+            OtelExporterKind::Gateway
+            | OtelExporterKind::OtlpHttp { .. }
+            | OtelExporterKind::OtlpGrpc { .. } => true,
         };
         Self {
             first_prompt_recorded: false,
@@ -59,11 +60,7 @@ impl StatuslineMetrics {
             return;
         }
         self.first_prompt_recorded = true;
-        let mode = if !chat
-            .config_ref()
-            .features
-            .enabled(Feature::TuiExtensionsStatusLine)
-        {
+        let mode = if !chat.custom_statusline_enabled() {
             "feature_off"
         } else if chat.selected_statusline_provider().is_some() {
             "custom"

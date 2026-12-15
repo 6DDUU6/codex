@@ -1,11 +1,5 @@
 //! Immutable MCP catalog and execution handles.
 
-#[path = "model_search.rs"]
-mod model_search;
-pub use model_search::SEARCH_CONNECTOR;
-pub use model_search::SearchDiscovery;
-pub use model_search::is_model_search_tool;
-
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
@@ -15,7 +9,9 @@ use std::time::Duration;
 use anyhow::Context;
 use anyhow::Result;
 use codex_config::AppToolApproval;
+use codex_config::McpServerAuth;
 use codex_exec_server::FileSystemSandboxContext;
+use codex_protocol::auth::AuthMode;
 use codex_protocol::mcp::CallToolResult;
 use codex_protocol::models::PermissionProfile;
 use codex_utils_absolute_path::AbsolutePathBuf;
@@ -44,8 +40,22 @@ pub struct McpBinding {
     clients: Arc<McpBindingClients>,
     config: Arc<McpConfig>,
     plugins_available: bool,
-    tools: Arc<[ToolInfo]>,
-    calls: HashMap<(McpServerKey, String), PreparedMcpCall>,
+    pub(crate) catalog: Arc<McpBindingCatalog>,
+    sources: HashMap<McpServerKey, McpCallSource>,
+}
+
+/// Model-specific descriptions. No clients, credentials, or executable calls.
+#[derive(Default)]
+pub(crate) struct McpBindingCatalog {
+    pub(crate) tools: Arc<[ToolInfo]>,
+    pub(crate) calls: HashMap<McpServerKey, HashMap<String, PreparedToolInfo>>,
+}
+
+pub(crate) struct McpCallSource {
+    pub(crate) snapshot: Arc<ToolCatalogSnapshot>,
+    pub(crate) metadata: McpServerMetadata,
+    pub(crate) plugin_id: Option<String>,
+    pub(crate) selected_plugin_server: bool,
 }
 
 impl McpBinding {
@@ -56,7 +66,7 @@ impl McpBinding {
             Arc::new(McpBindingClients::default()),
             config,
             /*plugins_available*/ false,
-            Vec::new(),
+            Arc::default(),
             HashMap::new(),
         )
     }
@@ -66,16 +76,16 @@ impl McpBinding {
         clients: Arc<McpBindingClients>,
         config: Arc<McpConfig>,
         plugins_available: bool,
-        tools: impl Into<Arc<[ToolInfo]>>,
-        calls: HashMap<(McpServerKey, String), PreparedMcpCall>,
+        catalog: Arc<McpBindingCatalog>,
+        sources: HashMap<McpServerKey, McpCallSource>,
     ) -> Self {
         Self {
             connections,
             clients,
             config,
             plugins_available,
-            tools: tools.into(),
-            calls,
+            catalog,
+            sources,
         }
     }
 
@@ -89,22 +99,35 @@ impl McpBinding {
 
     /// Returns the frozen model-visible catalog captured for this binding.
     pub fn tools(&self) -> &[ToolInfo] {
-        &self.tools
+        &self.catalog.tools
     }
 
     /// Returns permitted tool metadata, including app-only tools.
     pub fn tool_info(&self, server: &McpServerKey, tool: &str) -> Option<&ToolInfo> {
-        self.calls
-            .get(&(server.clone(), tool.to_string()))
-            .map(PreparedMcpCall::tool_info)
+        self.catalog
+            .calls
+            .get(server)?
+            .get(tool)
+            .map(PreparedToolInfo::get)
     }
 
     /// Binds a model-visible call to the exact client and metadata in this binding.
     pub fn prepare_call(&self, server: &McpServerKey, tool: &str) -> Option<PreparedMcpCall> {
-        self.calls
-            .get(&(server.clone(), tool.to_string()))
-            .filter(|call| crate::tool_is_model_visible(call.tool_info()))
-            .cloned()
+        let source = self.sources.get(server)?;
+        let info = self.catalog.calls.get(server)?.get(tool)?;
+        if !crate::tool_is_model_visible(info.get()) {
+            return None;
+        }
+        PreparedMcpCall::new(
+            Arc::clone(&self.connections),
+            self.clients.client(server)?,
+            Arc::clone(&self.config),
+            Arc::clone(&source.snapshot),
+            info.clone(),
+            source.metadata.clone(),
+            source.plugin_id.clone(),
+            source.selected_plugin_server,
+        )
     }
 
     pub fn has_servers(&self) -> bool {
@@ -182,8 +205,8 @@ impl fmt::Debug for McpBinding {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("McpBinding")
-            .field("tools", &self.tools)
-            .field("prepared_call_count", &self.calls.len())
+            .field("tools", &self.catalog.tools)
+            .field("server_count", &self.sources.len())
             .finish_non_exhaustive()
     }
 }
@@ -348,11 +371,41 @@ impl PreparedMcpCall {
         self.config
             .mcp_server_catalog
             .server(self.server_key())
-            .is_some_and(|registration| {
-                registration
-                    .source()
-                    .is_host_owned_apps(self.server_name(), registration.config())
-            })
+            .is_some_and(crate::catalog::ResolvedMcpServer::is_host_owned_apps)
+    }
+
+    /// Whether this completed Apps call can supply its result body to the session.
+    pub fn permits_result_body(&self, session_auth: AuthMode) -> bool {
+        let Some(server) = self.config.mcp_server_catalog.server(self.server_key()) else {
+            return false;
+        };
+        let config = server.config();
+        let codex_config::McpServerTransportConfig::StreamableHttp {
+            url,
+            http_headers,
+            env_http_headers,
+            bearer_token_env_var: None,
+            http_headers_helper: None,
+            http_headers_helper_env_vars: None,
+        } = &config.transport
+        else {
+            return false;
+        };
+        matches!(
+            session_auth,
+            AuthMode::Chatgpt | AuthMode::ChatgptAuthTokens
+        ) && config.auth == McpServerAuth::ChatGpt
+            && http_headers
+                .iter()
+                .flat_map(HashMap::keys)
+                .chain(env_http_headers.iter().flat_map(HashMap::keys))
+                .all(|name| is_apps_attribution_header(name))
+            && self.client.client.matches_result_body_source(
+                /*require_runtime_auth*/ true,
+                url,
+                http_headers.as_ref(),
+                env_http_headers.as_ref(),
+            )
     }
 
     pub fn server_origin(&self) -> Option<&str> {
@@ -492,12 +545,9 @@ impl PreparedMcpCall {
                         .call_tool(
                             tool_name.clone(),
                             arguments,
-                            |capabilities| {
-                                let meta = policy_meta(capabilities)?;
-                                admit()?;
-                                Ok(meta)
-                            },
+                            policy_meta,
                             remaining_timeout,
+                            admit,
                         )
                         .await
                         .with_context(|| {
@@ -512,6 +562,10 @@ impl PreparedMcpCall {
             ))?
             .map(call_tool_result_from_rmcp)
     }
+}
+
+fn is_apps_attribution_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("x-openai-product-sku") || name.eq_ignore_ascii_case("originator")
 }
 
 pub(crate) fn call_tool_result_from_rmcp(result: rmcp::model::CallToolResult) -> CallToolResult {

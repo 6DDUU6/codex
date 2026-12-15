@@ -160,6 +160,7 @@ pub(super) fn completed_item(
             TurnItem::AgentMessage(AgentMessageItem {
                 moderation: event.moderation.as_ref().map(|decision| {
                     codex_protocol::items::AgentMessageModeration {
+                        prompt_wellbeing_results: decision.prompt_wellbeing_results.clone(),
                         moderated: decision.moderated,
                         display: decision.display.clone(),
                     }
@@ -251,6 +252,7 @@ pub(super) fn completed_item(
                 input_images: event.input_images.clone(),
                 imagegen_request_id: None,
                 generation_id: event.generation_id.clone(),
+                image_metadata: event.image_metadata.clone(),
             })),
             None,
         )),
@@ -299,6 +301,7 @@ pub(super) fn completed_item(
             TurnItem::CommandExecution(CommandExecutionItem {
                 model_context: None,
                 sandbox_type: None,
+                executor_environment_id: None,
                 id: event.call_id.clone(),
                 plugin_id: event.plugin_id.clone(),
                 script_path: event.script_path.clone(),
